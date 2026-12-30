@@ -42,6 +42,7 @@ import tools.jackson.databind.node.ObjectNode;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -296,6 +297,8 @@ public class LambdaController {
     private static final int SYNC_REQUEST_LIMIT  = 6 * 1024 * 1024;
     private static final int ASYNC_REQUEST_LIMIT = 1 * 1024 * 1024;
     private static final int SYNC_RESPONSE_LIMIT = 6 * 1024 * 1024;
+    private static final List<String> LOG_TYPES = List.of("Tail", "None");
+    private static final List<String> INVOCATION_TYPES = List.of("DryRun", "RequestResponse", "Event");
 
     // A synchronous invocation waits for its function to finish; on a virtual thread that wait does
     // not hold one of the shared request workers.
@@ -312,6 +315,12 @@ public class LambdaController {
         String qualifier = uriInfo.getQueryParameters().getFirst("Qualifier");
         String region = regionResolver.resolveRegion(headers);
         String invocationTypeHeader = headers.getHeaderString("X-Amz-Invocation-Type");
+        String logType = headers.getHeaderString("X-Amz-Log-Type");
+        // Invalid header enums are rejected before the invocation payload limits are checked.
+        List<String> headerViolations = invokeHeaderViolations(logType, invocationTypeHeader);
+        if (!headerViolations.isEmpty()) {
+            throw SmithyValidationErrors.validationException(headerViolations);
+        }
         InvocationType type = InvocationType.parse(invocationTypeHeader);
 
         int payloadSize = payload != null ? payload.length : 0;
@@ -337,8 +346,7 @@ public class LambdaController {
                 ? decodeClientContext(objectMapper, headers.getHeaderString("X-Amz-Client-Context")) : null;
         String durableExecutionName = headers.getHeaderString("X-Amz-Durable-Execution-Name");
 
-        boolean logTail = type == InvocationType.RequestResponse
-                && "Tail".equals(headers.getHeaderString("X-Amz-Log-Type"));
+        boolean logTail = type == InvocationType.RequestResponse && "Tail".equals(logType);
         InvokeResult result = logTail
                 ? lambdaService.invoke(region, functionName, qualifier, payload, type, clientContext,
                         durableExecutionName, headers.getHeaderString("X-Amzn-Trace-Id"), true)
@@ -374,6 +382,19 @@ public class LambdaController {
         }
 
         return builder.build();
+    }
+
+    static List<String> invokeHeaderViolations(String logType, String invocationType) {
+        List<String> violations = new ArrayList<>();
+        addEnumViolation(violations, logType, "logType", LOG_TYPES);
+        addEnumViolation(violations, invocationType, "invocationType", INVOCATION_TYPES);
+        return violations;
+    }
+
+    private static void addEnumViolation(List<String> violations, String value, String field, List<String> allowed) {
+        if (value != null && !allowed.contains(value)) {
+            violations.add(SmithyValidationErrors.notInEnum(value, field, allowed));
+        }
     }
 
     static String decodeClientContext(ObjectMapper objectMapper, String encoded) {

@@ -18,7 +18,6 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 import tools.jackson.databind.ObjectMapper;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -32,8 +31,6 @@ import java.util.concurrent.CompletionException;
 public class LambdaResponseStreamController {
 
     private static final int REQUEST_LIMIT = 6 * 1024 * 1024;
-    private static final List<String> LOG_TYPES = List.of("Tail", "None");
-    private static final List<String> INVOCATION_TYPES = List.of("DryRun", "RequestResponse", "Event");
 
     private final LambdaService lambdaService;
     private final RegionResolver regionResolver;
@@ -108,18 +105,10 @@ public class LambdaResponseStreamController {
     }
 
     private static void validate(String logType, String invocationType, String qualifier) {
-        List<String> violations = new ArrayList<>();
-        addEnumViolation(violations, logType, "logType", LOG_TYPES);
-        addEnumViolation(violations, invocationType, "invocationType", INVOCATION_TYPES);
+        List<String> violations = LambdaController.invokeHeaderViolations(logType, invocationType);
         violations.addAll(LambdaService.invokeQualifierViolations(qualifier));
         if (!violations.isEmpty()) {
             throw SmithyValidationErrors.validationException(violations);
-        }
-    }
-
-    private static void addEnumViolation(List<String> violations, String value, String field, List<String> allowed) {
-        if (value != null && !allowed.contains(value)) {
-            violations.add(SmithyValidationErrors.notInEnum(value, field, allowed));
         }
     }
 }
