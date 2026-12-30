@@ -4,6 +4,7 @@ import io.floci.aws.services.lambda.model.InvocationType;
 import io.floci.aws.services.lambda.model.InvokeResult;
 import io.quarkus.test.InjectMock;
 import io.quarkus.test.junit.QuarkusTest;
+import io.restassured.specification.RequestSpecification;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -29,11 +30,11 @@ class LambdaInvokeLogTailIntegrationTest {
         when(lambdaService.invoke(any(), any(), any(), any(), any(), any(), any(), any(), eq(true)))
                 .thenReturn(result(200, "aGVsbG8K"));
 
-        given()
-                .header("X-Amz-Invocation-Type", "default".equals(invocationType) ? "" : invocationType)
-                .header("X-Amz-Log-Type", "Tail")
-                .body("{}")
-        .when()
+        RequestSpecification request = given().header("X-Amz-Log-Type", "Tail").body("{}");
+        if (!"default".equals(invocationType)) {
+            request.header("X-Amz-Invocation-Type", invocationType);
+        }
+        request.when()
                 .post("/2015-03-31/functions/log-tail/invocations")
         .then()
                 .statusCode(200)
