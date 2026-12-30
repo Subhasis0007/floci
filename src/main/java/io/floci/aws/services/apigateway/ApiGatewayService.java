@@ -1776,6 +1776,9 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
                 : new Stage.AccessLogSettings(logs == null ? null : logs.destinationArn(), value));
     }
 
+    private static final Set<String> STAGE_SETTING_HTTP_METHODS =
+            Set.of("*", "ANY", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT");
+
     private static final List<String> METHOD_SETTING_KEYS = List.of(
             "metrics/enabled",
             "logging/loglevel",
@@ -1807,7 +1810,7 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
             }
             String methodKey = path.substring(1, settingStart);
             int methodSeparator = methodKey.lastIndexOf('/');
-            if (methodSeparator < 0 || methodSeparator == methodKey.length() - 1) {
+            if (methodSeparator < 0 || !STAGE_SETTING_HTTP_METHODS.contains(methodKey.substring(methodSeparator + 1))) {
                 throw invalidMethodSettingPath(path);
             }
 
