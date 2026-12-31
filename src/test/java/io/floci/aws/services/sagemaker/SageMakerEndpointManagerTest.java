@@ -6,6 +6,7 @@ import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.ContainerInfo;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.EndpointInfo;
+import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.sagemaker.model.SageMakerEntities.EndpointResource;
 import io.floci.aws.services.sagemaker.model.SageMakerEntities.ModelResource;
@@ -14,11 +15,15 @@ import io.floci.core.docker.ContainerDetector;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.Closeable;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -35,6 +40,7 @@ import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -101,6 +107,7 @@ class SageMakerEndpointManagerTest {
         when(lifecycleManager.create(any())).thenThrow(new IllegalStateException("stop after the spec"));
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
         SageMakerEndpointManager manager = new SageMakerEndpointManager(containerBuilder, lifecycleManager,
+                mock(ContainerLogStreamer.class),
                 config, mock(ContainerDetector.class), mock(S3Service.class));
         SageMakerService service = mock(SageMakerService.class);
         EndpointResource endpoint = new EndpointResource();
@@ -149,6 +156,7 @@ class SageMakerEndpointManagerTest {
             exchange.close();
         });
         ping.start();
+        SageMakerEndpointManager manager = null;
         try {
             ContainerBuilder containerBuilder = mock(ContainerBuilder.class);
             ContainerBuilder.Builder specBuilder = mock(ContainerBuilder.Builder.class, RETURNS_SELF);
@@ -157,12 +165,19 @@ class SageMakerEndpointManagerTest {
             when(lifecycleManager.create(any())).thenReturn("container-of-111", "container-of-222");
             when(lifecycleManager.startCreated(anyString(), any())).thenAnswer(invocation -> new ContainerInfo(
                     invocation.getArgument(0), Map.of(8080, new EndpointInfo("127.0.0.1", ping.getAddress().getPort()))));
-            SageMakerEndpointManager manager = new SageMakerEndpointManager(containerBuilder, lifecycleManager,
-                    mock(EmulatorConfig.class, RETURNS_DEEP_STUBS), mock(ContainerDetector.class), mock(S3Service.class));
+            ContainerLogStreamer logStreamer = mock(ContainerLogStreamer.class);
+            Closeable firstLogs = mock(Closeable.class);
+            Closeable secondLogs = mock(Closeable.class);
+            when(logStreamer.attachPolledForAccount(anyString(), anyString(), anyString(), anyString(),
+                    anyString(), anyString())).thenReturn(firstLogs, secondLogs);
+            manager = new SageMakerEndpointManager(containerBuilder, lifecycleManager,
+                    logStreamer, mock(EmulatorConfig.class, RETURNS_DEEP_STUBS),
+                    mock(ContainerDetector.class), mock(S3Service.class));
             SageMakerService service = mock(SageMakerService.class);
             ModelResource model = new ModelResource();
             model.primaryContainer.put("Image", "example/serve:1");
             when(service.modelForEndpoint(any())).thenReturn(model);
+            when(service.firstVariant(any())).thenReturn(Optional.of("Blue"));
             for (String account : List.of("111111111111", "222222222222")) {
                 CountDownLatch published = new CountDownLatch(1);
                 doAnswer(invocation -> {
@@ -175,10 +190,63 @@ class SageMakerEndpointManagerTest {
 
             manager.stopEndpoint(sharedNameEndpoint("111111111111"));
 
-            verify(lifecycleManager).stopAndRemove("container-of-111", null);
+            verify(logStreamer).attachPolledForAccount("111111111111", "container-of-111",
+                    "/aws/sagemaker/Endpoints/shared", "Blue/container-of-111", "us-east-1", "sagemaker:shared");
+            verify(logStreamer).attachPolledForAccount("222222222222", "container-of-222",
+                    "/aws/sagemaker/Endpoints/shared", "Blue/container-of-222", "us-east-1", "sagemaker:shared");
+            verify(lifecycleManager).stopAndRemove("container-of-111", firstLogs);
             verify(lifecycleManager, never()).stopAndRemove(eq("container-of-222"), any());
             manager.stopManagedContainers();
+            verify(lifecycleManager).stopAndRemove("container-of-222", secondLogs);
+            verify(lifecycleManager, times(1)).stopAndRemove(eq("container-of-111"), any());
         } finally {
+            if (manager != null) {
+                manager.stopManagedContainers();
+            }
+            ping.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedOrSupersededStartDiscardsTheLogHandle(boolean failedPing) throws Exception {
+        HttpServer ping = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        ping.createContext("/ping", exchange -> {
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        ping.start();
+        ContainerBuilder builder = mock(ContainerBuilder.class);
+        when(builder.newContainer(anyString())).thenReturn(mock(ContainerBuilder.Builder.class, RETURNS_SELF));
+        ContainerLifecycleManager lifecycle = mock(ContainerLifecycleManager.class);
+        when(lifecycle.create(any())).thenReturn("container");
+        when(lifecycle.startCreated(anyString(), any())).thenReturn(new ContainerInfo("container", Map.of(
+                8080, new EndpointInfo(failedPing ? "bad host" : "127.0.0.1", ping.getAddress().getPort()))));
+        ContainerLogStreamer logStreamer = mock(ContainerLogStreamer.class);
+        Closeable logs = mock(Closeable.class);
+        when(logStreamer.attachPolledForAccount(anyString(), anyString(), anyString(), anyString(),
+                anyString(), anyString())).thenReturn(logs);
+        SageMakerEndpointManager manager = new SageMakerEndpointManager(builder, lifecycle, logStreamer,
+                mock(EmulatorConfig.class, RETURNS_DEEP_STUBS), mock(ContainerDetector.class), mock(S3Service.class));
+        try {
+            SageMakerService service = mock(SageMakerService.class);
+            ModelResource model = new ModelResource();
+            model.primaryContainer.put("Image", "example/serve:1");
+            when(service.modelForEndpoint(any())).thenReturn(model);
+            when(service.firstVariant(any())).thenReturn(Optional.of("Blue"));
+            when(service.finalizeEndpointStart(any())).thenReturn(failedPing);
+            CountDownLatch discarded = new CountDownLatch(1);
+            doAnswer(invocation -> {
+                discarded.countDown();
+                return null;
+            }).when(lifecycle).stopAndRemove("container", logs);
+            manager.startEndpointAsync(sharedNameEndpoint("111111111111"), service);
+            assertTrue(discarded.await(5, TimeUnit.SECONDS));
+            verify(logStreamer).attachPolledForAccount("111111111111", "container",
+                    "/aws/sagemaker/Endpoints/shared", "Blue/container", "us-east-1", "sagemaker:shared");
+            verify(lifecycle).stopAndRemove("container", logs);
+        } finally {
+            manager.stopManagedContainers();
             ping.stop(0);
         }
     }
@@ -198,7 +266,7 @@ class SageMakerEndpointManagerTest {
         ContainerLifecycleManager lifecycleManager = mock(ContainerLifecycleManager.class);
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
         SageMakerEndpointManager manager = new SageMakerEndpointManager(mock(ContainerBuilder.class),
-                lifecycleManager, config, mock(ContainerDetector.class), mock(S3Service.class));
+                lifecycleManager, mock(ContainerLogStreamer.class), config, mock(ContainerDetector.class), mock(S3Service.class));
         EndpointResource endpoint = new EndpointResource();
         endpoint.endpointName = "leftover";
         endpoint.region = "us-east-1";
@@ -213,6 +281,7 @@ class SageMakerEndpointManagerTest {
 
     private static SageMakerEndpointManager manager() {
         return new SageMakerEndpointManager(mock(ContainerBuilder.class), mock(ContainerLifecycleManager.class),
+                mock(ContainerLogStreamer.class),
                 mock(EmulatorConfig.class, RETURNS_DEEP_STUBS), mock(ContainerDetector.class), mock(S3Service.class));
     }
 }
