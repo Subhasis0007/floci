@@ -22,6 +22,7 @@ final class CopyRecordReader {
     private long nextLine = 1;
     private long recordLine = 1;
     private boolean afterCarriageReturn;
+    private boolean pendingJsonObjectStart;
     private byte[] lastRecord = new byte[0];
 
     CopyRecordReader(InputStream input, CopyStatementParser.S3CopyFrom spec) {
@@ -148,14 +149,30 @@ final class CopyRecordReader {
         long lastContentLine = nextLine;
         int lastContentLength = 0;
         int previous = 0;
+        int lastContentByte = 0;
         int value;
         recordLine = nextLine;
-        while ((value = input.read()) != -1) {
+        while ((value = readJsonByte()) != -1) {
             boolean whitespace = value == ' ' || value == '\t' || value == '\r' || value == '\n';
             if (record.size() == 0 && whitespace) {
                 trackLine(value);
                 recordLine = nextLine;
                 continue;
+            }
+            if (recoverJson && inString && depth == 1 && value == '{'
+                    && nextLine > lastContentLine && lastContentByte == '}') {
+                // A broken string ending with an apparent object close can precede another
+                // object. Probe only the opening byte after '{' to avoid splitting a plain
+                // string continuation such as "{continuation".
+                int following = input.read();
+                if (following != -1) {
+                    input.unread(following);
+                }
+                if (following == '"' || following == '}' || following == ' ' || following == '\t'
+                        || following == '\r' || following == '\n') {
+                    pendingJsonObjectStart = true;
+                    return record.terminatedAt(lastContentLength);
+                }
             }
             if (recoverJson && !inString && (value == '{' || value == '[') && record.size() > 0
                     && (depth == 0 || (depth <= CoreJackson.JACKSON2_MAX_NESTING_DEPTH
@@ -169,13 +186,12 @@ final class CopyRecordReader {
             if (!whitespace) {
                 lastContentLine = nextLine;
                 lastContentLength = record.size() + 1;
+                lastContentByte = value;
             }
             append(record, value, memoryTracker, false);
             if (inString) {
-                if (recoverJson && (value == '\n' || value == '\r')) {
-                    // A literal newline in a JSON string is invalid, so the next line can be read afresh.
-                    return record.toByteArray();
-                }
+                // Keep framing through the closing string and object even if a literal newline
+                // makes the string invalid. The JSON parser must reject the whole record once.
                 if (escaped) {
                     escaped = false;
                 } else if (value == '\\') {
@@ -215,6 +231,14 @@ final class CopyRecordReader {
         }
         record.write('\n');
         return record.toByteArray();
+    }
+
+    private int readJsonByte() throws IOException {
+        if (pendingJsonObjectStart) {
+            pendingJsonObjectStart = false;
+            return '{';
+        }
+        return input.read();
     }
 
     private static final class JsonRecord extends ByteArrayOutputStream {

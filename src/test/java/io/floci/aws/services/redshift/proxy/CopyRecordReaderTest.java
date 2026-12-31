@@ -55,6 +55,17 @@ class CopyRecordReaderTest {
         assertNull(next(reader));
     }
 
+    @Test
+    void tolerantJsonRetainsMalformedStringThroughClosingObject() throws IOException {
+        String malformed = "{\"name\":\"bad}\n{continuation\"}";
+        CopyRecordReader reader = reader(malformed + "\n{\"name\":\"good\"}\n", "FORMAT JSON 'auto'");
+        assertEquals(malformed + "\n", next(reader));
+        assertEquals(1, reader.recordLine());
+        assertEquals("{\"name\":\"good\"}\n", next(reader));
+        assertEquals(3, reader.recordLine());
+        assertNull(next(reader));
+    }
+
     private static CopyRecordReader reader(String content, String options) {
         CopyStatementParser.S3CopyFrom spec = (CopyStatementParser.S3CopyFrom) CopyStatementParser.parse(
                 "COPY events FROM 's3://bucket/data' " + options);
