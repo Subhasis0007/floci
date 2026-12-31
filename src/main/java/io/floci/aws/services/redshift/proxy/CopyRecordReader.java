@@ -158,7 +158,7 @@ final class CopyRecordReader {
                 recordLine = nextLine;
                 continue;
             }
-            if (recoverJson && inString && depth == 1 && value == '{'
+            if (recoverJson && inString && value == '{'
                     && nextLine > lastContentLine) {
                 // A raw line break is invalid inside a JSON string. A new object may
                 // follow a truncated string. Probe only the byte after '{' to avoid
