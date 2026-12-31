@@ -1,20 +1,24 @@
 package io.floci.aws.services.redshift.proxy;
 
+import io.floci.core.json.CoreJackson;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PushbackInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.BitSet;
 import java.util.function.IntConsumer;
 
-/** Reads one logical COPY record, retaining CSV newlines inside quoted fields. */
+/** Reads one logical COPY record, retaining CSV and JSON multiline records. */
 final class CopyRecordReader {
     private final PushbackInputStream input;
     private final boolean csv;
     private final boolean removeQuotes;
     private final boolean json;
     private final int delimiter;
-    private final boolean jsonLines;
+    private final boolean recoverJson;
     private long nextLine = 1;
     private long recordLine = 1;
     private boolean afterCarriageReturn;
@@ -24,15 +28,15 @@ final class CopyRecordReader {
         this(input, spec, false);
     }
 
-    CopyRecordReader(InputStream input, CopyStatementParser.S3CopyFrom spec, boolean wholeJson) {
-        this(new PushbackInputStream(input, 1), spec, wholeJson);
+    CopyRecordReader(InputStream input, CopyStatementParser.S3CopyFrom spec, boolean strictJson) {
+        this(new PushbackInputStream(input, 1), spec, strictJson);
     }
 
-    CopyRecordReader(PushbackInputStream input, CopyStatementParser.S3CopyFrom spec, boolean wholeJson) {
+    CopyRecordReader(PushbackInputStream input, CopyStatementParser.S3CopyFrom spec, boolean strictJson) {
         this.input = input;
         csv = spec.csv();
         json = spec.jsonAuto();
-        jsonLines = !wholeJson;
+        recoverJson = !strictJson;
         removeQuotes = spec.transforms().removeQuotes();
         String separator = spec.delimiter() != null ? spec.delimiter() : (csv ? "," : "|");
         delimiter = separator.getBytes(StandardCharsets.UTF_8)[0] & 0xff;
@@ -61,50 +65,18 @@ final class CopyRecordReader {
     }
 
     private byte[] readRecord(IntConsumer memoryTracker, boolean discardHeader) throws IOException {
+        if (json && !discardHeader) {
+            return readJsonRecord(memoryTracker);
+        }
         ByteArrayOutputStream record = new ByteArrayOutputStream();
         recordLine = nextLine;
         int quote = 0;
-        int depth = 0;
-        boolean jsonString = false;
-        boolean jsonEscape = false;
         boolean fieldStart = true;
         boolean seen = false;
         int value;
         while ((value = input.read()) != -1) {
-            if (json && !jsonLines && record.size() == 0 && Character.isWhitespace(value)) {
-                trackLine(value);
-                recordLine = nextLine;
-                continue;
-            }
             seen = true;
             append(record, value, memoryTracker, discardHeader);
-            if (json) {
-                if (jsonLines && value == '\n') {
-                    return record.toByteArray();
-                }
-                if (!jsonLines) {
-                    if (jsonEscape) {
-                        jsonEscape = false;
-                    } else if (jsonString && value == '\\') {
-                        jsonEscape = true;
-                    } else if (value == '"') {
-                        jsonString = !jsonString;
-                    } else if (!jsonString) {
-                        if (value == '{' || value == '[') {
-                            depth++;
-                        } else if (value == '}' || value == ']') {
-                            depth--;
-                            if (depth == 0) {
-                                record.write('\n');
-                                return record.toByteArray();
-                            }
-                        } else if (value == '\n' && depth == 0) {
-                            return record.toByteArray();
-                        }
-                    }
-                }
-                continue;
-            }
             if (!csv && value == '\\') {
                 int escaped = input.read();
                 if (escaped != -1) {
@@ -165,6 +137,97 @@ final class CopyRecordReader {
         }
         append(record, '\n', memoryTracker, false);
         return record.toByteArray();
+    }
+
+    private byte[] readJsonRecord(IntConsumer memoryTracker) throws IOException {
+        JsonRecord record = new JsonRecord();
+        BitSet arrays = new BitSet();
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        long lastContentLine = nextLine;
+        int lastContentLength = 0;
+        int previous = 0;
+        int value;
+        recordLine = nextLine;
+        while ((value = input.read()) != -1) {
+            boolean whitespace = value == ' ' || value == '\t' || value == '\r' || value == '\n';
+            if (record.size() == 0 && whitespace) {
+                trackLine(value);
+                recordLine = nextLine;
+                continue;
+            }
+            if (recoverJson && !inString && (value == '{' || value == '[') && record.size() > 0
+                    && (depth == 0 || (depth <= CoreJackson.JACKSON2_MAX_NESTING_DEPTH
+                            && nextLine > lastContentLine && !acceptsNestedJsonValue(arrays.get(depth - 1), previous)))) {
+                // A new container cannot follow a completed value or substitute for an object key.
+                // Preserve the next candidate rather than absorbing it into an unterminated record.
+                // When a nested value is legal, retain it: that boundary is ambiguous in malformed input.
+                input.unread(value);
+                return record.terminatedAt(lastContentLength);
+            }
+            if (!whitespace) {
+                lastContentLine = nextLine;
+                lastContentLength = record.size() + 1;
+            }
+            append(record, value, memoryTracker, false);
+            if (inString) {
+                if (recoverJson && (value == '\n' || value == '\r')) {
+                    // A literal newline in a JSON string is invalid, so the next line can be read afresh.
+                    return record.toByteArray();
+                }
+                if (escaped) {
+                    escaped = false;
+                } else if (value == '\\') {
+                    escaped = true;
+                } else if (value == '"') {
+                    inString = false;
+                    previous = value;
+                }
+                continue;
+            }
+            if (value == '"') {
+                inString = true;
+            } else if (value == '{' || value == '[') {
+                // Above Jackson's own nesting limit the record is already invalid. Keep counting
+                // depth, but do not allocate unbounded recovery state or guess the parent container.
+                if (recoverJson && depth < CoreJackson.JACKSON2_MAX_NESTING_DEPTH) {
+                    arrays.set(depth, value == '[');
+                }
+                depth++;
+            } else if (value == '}' || value == ']') {
+                if (depth > 0) {
+                    depth--;
+                }
+                if (depth == 0) {
+                    record.write('\n');
+                    return record.toByteArray();
+                }
+            } else if (value == '\n' && depth == 0) {
+                return record.toByteArray();
+            }
+            if (!whitespace) {
+                previous = value;
+            }
+        }
+        if (record.size() == 0) {
+            return null;
+        }
+        record.write('\n');
+        return record.toByteArray();
+    }
+
+    private static final class JsonRecord extends ByteArrayOutputStream {
+        byte[] terminatedAt(int length) {
+            // Drop only the whitespace between records without copying the whole buffer twice.
+            byte[] result = Arrays.copyOf(buf, length + 1);
+            result[length] = '\n';
+            return result;
+        }
+    }
+
+    private static boolean acceptsNestedJsonValue(boolean array, int previous) {
+        return array ? previous == '[' || previous == ',' : previous == ':';
     }
 
     long recordLine() {
