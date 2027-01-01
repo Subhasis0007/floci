@@ -2087,6 +2087,9 @@ $floci$;
 CREATE OR REPLACE FUNCTION floci_internal.super_to_int2(value pg_catalog.super)
 RETURNS smallint LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
 BEGIN
+    IF jsonb_typeof(value) = 'string' THEN
+        RETURN (value #>> '{}')::smallint;
+    END IF;
     IF jsonb_typeof(value) <> 'number' THEN
         RETURN NULL;
     END IF;
@@ -2099,6 +2102,9 @@ $floci$;
 CREATE OR REPLACE FUNCTION floci_internal.super_to_int4(value pg_catalog.super)
 RETURNS integer LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
 BEGIN
+    IF jsonb_typeof(value) = 'string' THEN
+        RETURN (value #>> '{}')::integer;
+    END IF;
     IF jsonb_typeof(value) <> 'number' THEN
         RETURN NULL;
     END IF;
@@ -2111,6 +2117,9 @@ $floci$;
 CREATE OR REPLACE FUNCTION floci_internal.super_to_int8(value pg_catalog.super)
 RETURNS bigint LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
 BEGIN
+    IF jsonb_typeof(value) = 'string' THEN
+        RETURN (value #>> '{}')::bigint;
+    END IF;
     IF jsonb_typeof(value) <> 'number' THEN
         RETURN NULL;
     END IF;
@@ -2123,6 +2132,9 @@ $floci$;
 CREATE OR REPLACE FUNCTION floci_internal.super_to_numeric(value pg_catalog.super)
 RETURNS numeric LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
 BEGIN
+    IF jsonb_typeof(value) = 'string' THEN
+        RETURN (value #>> '{}')::numeric;
+    END IF;
     IF jsonb_typeof(value) <> 'number' THEN
         RETURN NULL;
     END IF;
@@ -2140,10 +2152,10 @@ DECLARE
     num numeric;
     rounded numeric;
 BEGIN
-    IF jsonb_typeof(value) <> 'number' OR precision_arg <= 0 THEN
+    IF jsonb_typeof(value) NOT IN ('number', 'string') OR precision_arg <= 0 THEN
         RETURN NULL;
     END IF;
-    num := (value::text)::numeric;
+    num := (value #>> '{}')::numeric;
     rounded := round(num, scale_arg);
     IF abs(rounded) >= power(10::numeric, precision_arg - scale_arg) THEN
         RETURN NULL;
@@ -2157,6 +2169,9 @@ $floci$;
 CREATE OR REPLACE FUNCTION floci_internal.super_to_float4(value pg_catalog.super)
 RETURNS real LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
 BEGIN
+    IF jsonb_typeof(value) = 'string' THEN
+        RETURN (value #>> '{}')::real;
+    END IF;
     IF jsonb_typeof(value) <> 'number' THEN
         RETURN NULL;
     END IF;
@@ -2169,6 +2184,9 @@ $floci$;
 CREATE OR REPLACE FUNCTION floci_internal.super_to_float8(value pg_catalog.super)
 RETURNS double precision LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
 BEGIN
+    IF jsonb_typeof(value) = 'string' THEN
+        RETURN (value #>> '{}')::double precision;
+    END IF;
     IF jsonb_typeof(value) <> 'number' THEN
         RETURN NULL;
     END IF;
@@ -2185,6 +2203,9 @@ DECLARE
 BEGIN
     IF jsonb_typeof(value) = 'boolean' THEN
         RETURN (value::text)::boolean;
+    END IF;
+    IF jsonb_typeof(value) = 'string' THEN
+        RETURN (value #>> '{}')::boolean;
     END IF;
     IF jsonb_typeof(value) = 'number' THEN
         num := (value::text)::numeric;

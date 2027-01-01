@@ -47,6 +47,26 @@ class RedshiftSuperSqlRewriterTest {
     }
 
     @Test
+    void normalizesJsonNullOnlyInNavigatedNullPredicates() {
+        assertEquals("SELECT NULLIF(floci_internal.super_field(doc, E'a'), 'null'::pg_catalog.super) IS NULL FROM events",
+                RedshiftSuperSqlRewriter.rewrite("SELECT doc.a IS NULL FROM events", EVENTS));
+        assertEquals("SELECT NULLIF(floci_internal.super_field(doc, E'a'), 'null'::pg_catalog.super) IS NOT NULL FROM events",
+                RedshiftSuperSqlRewriter.rewrite("SELECT ((doc.a)) IS NOT NULL FROM events", EVENTS));
+        assertEquals("SELECT JSON_TYPEOF(floci_internal.super_field(doc, E'a')) FROM events",
+                RedshiftSuperSqlRewriter.rewrite("SELECT JSON_TYPEOF(doc.a) FROM events", EVENTS));
+        assertEquals("SELECT floci_internal.super_to_int4(floci_internal.super_field(doc, E'a')) IS NULL FROM events",
+                RedshiftSuperSqlRewriter.rewrite("SELECT doc.a::int IS NULL FROM events", EVENTS));
+        assertEquals("SELECT (floci_internal.super_to_int4(floci_internal.super_field(doc, E'a')) = 2) IS NULL FROM events",
+                RedshiftSuperSqlRewriter.rewrite("SELECT (doc.a::int = 2) IS NULL FROM events", EVENTS));
+        assertEquals("SELECT doc IS NULL FROM events",
+                RedshiftSuperSqlRewriter.rewrite("SELECT doc IS NULL FROM events", EVENTS));
+        assertEquals("WITH c AS (SELECT NULLIF(floci_internal.super_field(doc, E'a'), 'null'::pg_catalog.super)"
+                        + " IS NULL AS flag FROM events) SELECT flag::varchar FROM c",
+                RedshiftSuperSqlRewriter.rewrite(
+                        "WITH c AS (SELECT doc.a IS NULL AS flag FROM events) SELECT flag::varchar FROM c", EVENTS));
+    }
+
+    @Test
     void rewritesBracketStringMixedCaseAndDynamicSubscript() {
         assertEquals(
                 "SELECT floci_internal.super_subscript(doc, 'k') AS doc FROM events",

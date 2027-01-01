@@ -108,6 +108,44 @@ class RedshiftSuperNavigationDockerNightlyIntegrationTest {
     }
 
     @Test
+    void treatsNavigatedJsonNullAsNullWithoutChangingItsDynamicType() throws Exception {
+        try (Connection connection = connect(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE events (id INT, doc SUPER)");
+            statement.execute("INSERT INTO events VALUES (1, JSON_PARSE('{\"a\":null,\"arr\":[null],\"s\":\"null\"}'))");
+            assertEquals("t", string(statement, "SELECT doc.a IS NULL FROM events"));
+            assertEquals("f", string(statement, "SELECT ((doc.a)) IS NOT NULL FROM events"));
+            assertEquals("t", string(statement, "SELECT doc.arr[0] IS NULL FROM events"));
+            assertEquals("t", string(statement, "SELECT doc.missing IS NULL FROM events"));
+            assertEquals("f", string(statement, "SELECT doc.s IS NULL FROM events"));
+            assertEquals("null", string(statement, "SELECT JSON_TYPEOF(doc.a) FROM events"));
+            assertEquals("null", string(statement, "SELECT JSON_SERIALIZE(doc.a) FROM events"));
+            assertEquals("t", string(statement, "SELECT JSON_PARSE('{\"a\":null}').a IS NULL"));
+        }
+    }
+
+    @Test
+    void castsValidScalarStringsAndRejectsInvalidOrOutOfRangeValues() throws Exception {
+        try (Connection connection = connect(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE events (id INT, doc SUPER)");
+            statement.execute("INSERT INTO events VALUES (1, JSON_PARSE('{\"n\":\"42\",\"yes\":\"true\","
+                    + "\"no\":\"false\",\"price\":\"1.25\",\"bad\":\"alice\",\"big\":\"999999999999999999999999\"}'))");
+            assertEquals("42", string(statement, "SELECT doc.n::smallint FROM events"));
+            assertEquals("42", string(statement, "SELECT CAST(doc.n AS int) FROM events"));
+            assertEquals("42", string(statement, "SELECT doc.n::bigint FROM events"));
+            assertEquals("1.25", string(statement, "SELECT doc.price::numeric FROM events"));
+            assertEquals("1.25", string(statement, "SELECT doc.price::numeric(4,2) FROM events"));
+            assertEquals("1.25", string(statement, "SELECT doc.price::real FROM events"));
+            assertEquals("1.25", string(statement, "SELECT doc.price::double precision FROM events"));
+            assertEquals("t", string(statement, "SELECT doc.yes::boolean FROM events"));
+            assertEquals("f", string(statement, "SELECT doc.no::boolean FROM events"));
+            assertNull(string(statement, "SELECT doc.bad::int FROM events"));
+            assertNull(string(statement, "SELECT doc.bad::boolean FROM events"));
+            assertNull(string(statement, "SELECT doc.big::bigint FROM events"));
+            assertNull(string(statement, "SELECT doc.price::numeric(2,2) FROM events"));
+        }
+    }
+
+    @Test
     void supportsClausesCtesDerivedTablesTempTablesAndSearchPath() throws Exception {
         try (Connection connection = connect(); Statement statement = connection.createStatement()) {
             statement.execute("CREATE SCHEMA app");

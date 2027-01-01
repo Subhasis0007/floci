@@ -1259,7 +1259,7 @@ public final class RedshiftSuperSqlRewriter {
                 depth++;
             } else if (isSymbol(t, ")") || isSymbol(t, "]")) {
                 depth--;
-            } else if (depth == 0 && isDoubleColonAt(tokens, i)) {
+            } else if (depth == 0 && (isDoubleColonAt(tokens, i) || isNullPredicate(tokens, i, end))) {
                 return false;
             }
         }
@@ -1324,6 +1324,22 @@ public final class RedshiftSuperSqlRewriter {
                             scope, depth + 1, replacements);
                     i = close + 1;
                     continue;
+                }
+                if (isNullPredicate(tokens, close + 1, end)) {
+                    int innerStart = i + 1;
+                    int innerEnd = close;
+                    while (innerStart < innerEnd && isSymbol(tokens.get(innerStart), "(")
+                            && closingParen(tokens, innerStart, innerEnd) == innerEnd - 1) {
+                        innerStart++;
+                        innerEnd--;
+                    }
+                    String inner = tryRewriteSingleSuperExpr(sql, tokens, innerStart, innerEnd,
+                            resolver, scope, depth + 1, true);
+                    if (inner != null) {
+                        replacements.add(new Replacement(tok.start(), tokens.get(close).end(), nullIfJsonNull(inner)));
+                        i = close + 1;
+                        continue;
+                    }
                 }
                 if (close + 1 < end
                         && (isSymbol(tokens.get(close + 1), ".")
@@ -1468,6 +1484,7 @@ public final class RedshiftSuperSqlRewriter {
         ChainResult chain = consumeNavigationChain(sql, tokens, chainStart, end, baseSql,
                 resolver, scope, depth + 1);
         LaxCast lax = parsePostfixLaxCast(sql, tokens, chain.endIndex, end);
+        boolean nullPredicate = chain.navigated && lax == null && isNullPredicate(tokens, chain.endIndex, end);
         if (!chain.navigated && lax == null) {
             return -1;
         }
@@ -1476,9 +1493,27 @@ public final class RedshiftSuperSqlRewriter {
         if (lax != null) {
             result = wrapLaxCast(result, lax);
             nextIdx = lax.endIndex;
+        } else if (nullPredicate) {
+            result = nullIfJsonNull(result);
         }
         replacements.add(new Replacement(replaceStart, tokens.get(nextIdx - 1).end(), result));
         return nextIdx;
+    }
+
+    private static boolean isNullPredicate(List<Token> tokens, int index, int end) {
+        if (index >= end || !tokens.get(index).keyword("IS")) {
+            return false;
+        }
+        int next = index + 1;
+        if (next < end && tokens.get(next).keyword("NOT")) {
+            next++;
+        }
+        return next < end && tokens.get(next).keyword("NULL");
+    }
+
+    private static String nullIfJsonNull(String expr) {
+        // Keep JSON null as a SUPER value for JSON_TYPEOF and JSON_SERIALIZE, normalizing only for predicates.
+        return "NULLIF(" + expr + ", 'null'::pg_catalog.super)";
     }
 
     private static void rewriteSelectList(String sql, List<Token> tokens, int start, int end,
@@ -1518,6 +1553,12 @@ public final class RedshiftSuperSqlRewriter {
 
     private static String tryRewriteSingleSuperExpr(String sql, List<Token> tokens, int start, int end,
                                                     SuperColumnResolver resolver, Scope scope, int depth) {
+        return tryRewriteSingleSuperExpr(sql, tokens, start, end, resolver, scope, depth, false);
+    }
+
+    private static String tryRewriteSingleSuperExpr(String sql, List<Token> tokens, int start, int end,
+                                                    SuperColumnResolver resolver, Scope scope, int depth,
+                                                    boolean requireNavigation) {
         if (start >= end) {
             return null;
         }
@@ -1529,7 +1570,7 @@ public final class RedshiftSuperSqlRewriter {
                 String baseSql = sql.substring(first.start(), tokens.get(start + 1).end()) + innerSql + ")";
                 ChainResult chain = consumeNavigationChain(sql, tokens, close + 1, end, baseSql,
                         resolver, scope, depth + 1);
-                if (chain.endIndex == end) {
+                if (chain.endIndex == end && (!requireNavigation || chain.navigated)) {
                     return chain.rewrittenSql;
                 }
             }
@@ -1542,7 +1583,7 @@ public final class RedshiftSuperSqlRewriter {
                 String baseSql = "(" + innerSql + ")";
                 ChainResult chain = consumeNavigationChain(sql, tokens, close + 1, end, baseSql,
                         resolver, scope, depth + 1);
-                if (chain.endIndex == end) {
+                if (chain.endIndex == end && (!requireNavigation || chain.navigated)) {
                     return chain.rewrittenSql;
                 }
             }
@@ -1555,7 +1596,7 @@ public final class RedshiftSuperSqlRewriter {
                 String baseSql = sql.substring(first.start(), tokens.get(afterBase - 1).end());
                 ChainResult chain = consumeNavigationChain(sql, tokens, afterBase, end, baseSql,
                         resolver, scope, depth + 1);
-                if (chain.endIndex == end) {
+                if (chain.endIndex == end && (!requireNavigation || chain.navigated)) {
                     return chain.rewrittenSql;
                 }
             }
