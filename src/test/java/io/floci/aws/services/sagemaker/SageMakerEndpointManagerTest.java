@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -249,6 +250,121 @@ class SageMakerEndpointManagerTest {
             manager.stopManagedContainers();
             ping.stop(0);
         }
+    }
+
+    @Test
+    void failedContainerStartDrainsAndClosesAttachedLogs() throws Exception {
+        ContainerBuilder builder = mock(ContainerBuilder.class);
+        when(builder.newContainer(anyString())).thenReturn(mock(ContainerBuilder.Builder.class, RETURNS_SELF));
+        ContainerLifecycleManager lifecycle = mock(ContainerLifecycleManager.class);
+        when(lifecycle.create(any())).thenReturn("container");
+        when(lifecycle.startCreated(anyString(), any())).thenThrow(new IllegalStateException("endpoint inspection failed"));
+        ContainerLogStreamer streamer = mock(ContainerLogStreamer.class);
+        Closeable logs = mock(Closeable.class);
+        when(streamer.attachPolledForAccount(anyString(), anyString(), anyString(), anyString(),
+                anyString(), anyString())).thenReturn(logs);
+        SageMakerEndpointManager manager = new SageMakerEndpointManager(builder, lifecycle, streamer,
+                mock(EmulatorConfig.class, RETURNS_DEEP_STUBS), mock(ContainerDetector.class), mock(S3Service.class));
+        try {
+            SageMakerService service = mock(SageMakerService.class);
+            ModelResource model = new ModelResource();
+            model.primaryContainer.put("Image", "example/serve:1");
+            when(service.modelForEndpoint(any())).thenReturn(model);
+            CountDownLatch published = new CountDownLatch(1);
+            doAnswer(invocation -> {
+                published.countDown();
+                return true;
+            }).when(service).finalizeEndpointStart(any());
+            manager.startEndpointAsync(sharedNameEndpoint("111111111111"), service);
+            assertTrue(published.await(5, TimeUnit.SECONDS));
+            verify(lifecycle).stopAndRemove("container", logs);
+            verify(logs).close();
+        } finally {
+            manager.stopManagedContainers();
+        }
+    }
+
+    @Test
+    void resetPreventsAnOldStartFromAttachingLogs() throws Exception {
+        ContainerBuilder builder = mock(ContainerBuilder.class);
+        when(builder.newContainer(anyString())).thenReturn(mock(ContainerBuilder.Builder.class, RETURNS_SELF));
+        ContainerLifecycleManager lifecycle = mock(ContainerLifecycleManager.class);
+        CountDownLatch creating = new CountDownLatch(1);
+        CompletableFuture<String> created = new CompletableFuture<>();
+        when(lifecycle.create(any())).thenAnswer(invocation -> {
+            creating.countDown();
+            return created.join();
+        });
+        when(lifecycle.startCreated(anyString(), any())).thenReturn(new ContainerInfo("old", Map.of(
+                8080, new EndpointInfo("bad host", 1))));
+        ContainerLogStreamer streamer = mock(ContainerLogStreamer.class);
+        SageMakerEndpointManager manager = new SageMakerEndpointManager(builder, lifecycle, streamer,
+                mock(EmulatorConfig.class, RETURNS_DEEP_STUBS), mock(ContainerDetector.class), mock(S3Service.class));
+        try {
+            SageMakerService service = mock(SageMakerService.class);
+            ModelResource model = new ModelResource();
+            model.primaryContainer.put("Image", "example/serve:1");
+            when(service.modelForEndpoint(any())).thenReturn(model);
+            CountDownLatch published = new CountDownLatch(1);
+            doAnswer(invocation -> {
+                published.countDown();
+                return true;
+            }).when(service).finalizeEndpointStart(any());
+            manager.startEndpointAsync(sharedNameEndpoint("111111111111"), service);
+            assertTrue(creating.await(5, TimeUnit.SECONDS));
+            manager.stopManagedContainers();
+            manager.clear();
+            manager.afterReset();
+            created.complete("old");
+            assertTrue(published.await(5, TimeUnit.SECONDS));
+            verify(streamer, never()).attachPolledForAccount(anyString(), anyString(), anyString(),
+                    anyString(), anyString(), anyString());
+            verify(lifecycle).stopAndRemove("old", null);
+        } finally {
+            created.complete("old");
+            manager.stopManagedContainers();
+        }
+    }
+
+    @Test
+    void concurrentStopsCannotRemoveTheContainerDuringTheFirstDrain() throws Exception {
+        ContainerLifecycleManager lifecycle = mock(ContainerLifecycleManager.class);
+        SageMakerEndpointManager manager = new SageMakerEndpointManager(mock(ContainerBuilder.class),
+                lifecycle, mock(ContainerLogStreamer.class), mock(EmulatorConfig.class, RETURNS_DEEP_STUBS),
+                mock(ContainerDetector.class), mock(S3Service.class));
+        EndpointResource endpoint = sharedNameEndpoint("111111111111");
+        endpoint.containerId = "container";
+        CountDownLatch draining = new CountDownLatch(1);
+        CountDownLatch attempted = new CountDownLatch(1);
+        CountDownLatch secondEntered = new CountDownLatch(1);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            draining.countDown();
+            release.join();
+            return null;
+        }).doAnswer(invocation -> {
+            secondEntered.countDown();
+            return null;
+        }).when(lifecycle).stopAndRemove("container", null);
+        CompletableFuture<Void> first = CompletableFuture.runAsync(() -> manager.stopEndpoint(endpoint));
+        CompletableFuture<Void> second = null;
+        try {
+            assertTrue(draining.await(5, TimeUnit.SECONDS));
+            second = CompletableFuture.runAsync(() -> {
+                attempted.countDown();
+                manager.stopEndpoint(endpoint);
+            });
+            assertTrue(attempted.await(5, TimeUnit.SECONDS));
+            assertFalse(secondEntered.await(250, TimeUnit.MILLISECONDS));
+        } finally {
+            release.complete(null);
+            first.get(5, TimeUnit.SECONDS);
+            if (second != null) {
+                second.get(5, TimeUnit.SECONDS);
+            }
+            manager.stopManagedContainers();
+        }
+        assertTrue(secondEntered.await(5, TimeUnit.SECONDS));
     }
 
     /** The stored record of an endpoint named "shared" while it starts, before a container is recorded on it. */

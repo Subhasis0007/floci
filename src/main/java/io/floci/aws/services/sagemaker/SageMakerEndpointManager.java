@@ -83,10 +83,12 @@ public class SageMakerEndpointManager implements ContainerTeardown, Resettable {
     }
 
     void startEndpointAsync(EndpointResource endpoint, SageMakerService service, long backoffMillis) {
-        executor.submit(() -> startEndpoint(endpoint, service, backoffMillis));
+        ExecutorService generation = executor;
+        generation.submit(() -> startEndpoint(endpoint, service, backoffMillis, generation));
     }
 
-    private void startEndpoint(EndpointResource endpoint, SageMakerService service, long backoffMillis) {
+    private void startEndpoint(EndpointResource endpoint, SageMakerService service, long backoffMillis,
+                               ExecutorService generation) {
         String containerId = null;
         try {
             ModelResource model = service.modelForEndpoint(endpoint);
@@ -97,11 +99,7 @@ public class SageMakerEndpointManager implements ContainerTeardown, Resettable {
                 throw new IllegalArgumentException("PrimaryContainer.Image is required");
             }
             String name = containerName(config, endpoint.accountId, endpoint.region, endpoint.endpointName);
-            String previous = containers.remove(identity(endpoint));
-            if (previous != null) {
-                stopContainer(previous);
-            }
-            lifecycleManager.removeIfExists(name);
+            prepareStart(endpoint, name, generation);
             ContainerBuilder.Builder builder = containerBuilder.newContainer(image)
                     .withName(name)
                     .withEnv(environment(endpoint.region, map(c.get("Environment"))))
@@ -119,13 +117,13 @@ public class SageMakerEndpointManager implements ContainerTeardown, Resettable {
             if (modelDataUrl != null && !modelDataUrl.isBlank()) {
                 copyModelData(containerId, modelDataUrl, backoffMillis);
             }
+            // Attach while the container still exists but before startup can fail resolving its endpoints.
+            registerLogs(endpoint, containerId, generation);
             ContainerInfo info = lifecycleManager.startCreated(containerId, spec);
             EndpointInfo ep = info.getEndpoint(PORT);
             endpoint.containerId = containerId;
             endpoint.invokeHost = ep.host();
             endpoint.invokePort = ep.port();
-            containers.put(identity(endpoint), containerId);
-            attachLogs(endpoint, containerId);
             waitForPing(endpoint.invokeHost, endpoint.invokePort);
             endpoint.endpointStatus = "InService";
             endpoint.failureReason = null;
@@ -161,7 +159,25 @@ public class SageMakerEndpointManager implements ContainerTeardown, Resettable {
         }
     }
 
-    private void attachLogs(EndpointResource endpoint, String containerId) {
+    private synchronized void prepareStart(EndpointResource endpoint, String name, ExecutorService generation) {
+        requireCurrentGeneration(generation);
+        String previous = containers.remove(identity(endpoint));
+        if (previous != null) {
+            stopContainer(previous);
+        }
+        lifecycleManager.removeIfExists(name);
+    }
+
+    private void requireCurrentGeneration(ExecutorService generation) {
+        if (generation != executor || generation.isShutdown()) {
+            throw new IllegalStateException("Endpoint start superseded by reset");
+        }
+    }
+
+    // Serialize log creation with teardown: once reset returns, no old worker can create a stream.
+    private synchronized void registerLogs(EndpointResource endpoint, String containerId, ExecutorService generation) {
+        requireCurrentGeneration(generation);
+        containers.put(identity(endpoint), containerId);
         String variant = endpoint.hostedVariant == null ? "AllTraffic" : endpoint.hostedVariant;
         try {
             Closeable handle = logStreamer.attachPolledForAccount(endpoint.accountId, containerId,
@@ -169,25 +185,35 @@ public class SageMakerEndpointManager implements ContainerTeardown, Resettable {
                     endpoint.region, "sagemaker:" + endpoint.endpointName);
             if (handle != null) {
                 logs.put(containerId, handle);
-                // A delete or reset might have stopped this container while the log was attached.
-                if (!containerId.equals(containers.get(identity(endpoint)))) {
-                    stopContainer(containerId);
-                }
             }
         } catch (RuntimeException e) {
             LOG.warnv("Could not attach logs for SageMaker endpoint {0}: {1}", endpoint.endpointName, e.getMessage());
         }
     }
 
-    private void stopContainer(String containerId) {
-        lifecycleManager.stopAndRemove(containerId, logs.remove(containerId));
+    // Serialize Docker cleanup so a second caller cannot remove the source while the first drains it.
+    private synchronized void stopContainer(String containerId) {
+        Closeable handle = logs.remove(containerId);
+        try {
+            lifecycleManager.stopAndRemove(containerId, handle);
+        } finally {
+            // Best-effort removal leaves the handle open if Docker could not stop or remove it.
+            // Once the endpoint is discarded, its manager must cancel polling regardless.
+            if (handle != null) {
+                try {
+                    handle.close();
+                } catch (Exception e) {
+                    LOG.debugv("Could not close SageMaker container log {0}: {1}", containerId, e.getMessage());
+                }
+            }
+        }
     }
 
     /**
      * Stops and removes the endpoint's container: the one its record names, else the one a start of this process
      * brought up, else any container of the endpoint's name, which a crash can leave behind with no record of it.
      */
-    public void stopEndpoint(EndpointResource endpoint) {
+    public synchronized void stopEndpoint(EndpointResource endpoint) {
         String tracked = containers.remove(identity(endpoint));
         String containerId = endpoint.containerId != null ? endpoint.containerId : tracked;
         if (containerId != null) {
