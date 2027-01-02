@@ -583,8 +583,8 @@ public class RedshiftDataService implements Resettable, StoredResourceArns {
                     runOnConnection(stored, connection, sql, parameters, target.spectrum(), execution, false);
                     execution.commit(() -> {
                         if (session != null && session.inTransaction() && RedshiftAuditSql.isStandaloneTruncate(sql)) {
-                            commitRetainedTruncate(connection, session,
-                                    () -> completeSessionAudit(stored, target, session, true));
+                            endRetainedTransaction(connection, session, true,
+                                    committed -> completeSessionAudit(stored, target, session, committed));
                         } else if ((session == null || !session.inTransaction()) && !connection.getAutoCommit()) {
                             connection.commit();
                         }
@@ -683,12 +683,16 @@ public class RedshiftDataService implements Resettable, StoredResourceArns {
         }
     }
 
-    private static void commitRetainedTruncate(Connection connection, RedshiftDataSessions.Reservation session,
-                                               Runnable completeAudit) throws SQLException {
+    private static void endRetainedTransaction(Connection connection, RedshiftDataSessions.Reservation session,
+                                               boolean committed, Consumer<Boolean> completeAudit) throws SQLException {
         if (!connection.getAutoCommit()) {
-            connection.commit();
+            if (committed) {
+                connection.commit();
+            } else {
+                connection.rollback();
+            }
         }
-        completeAudit.run();
+        completeAudit.accept(committed);
         session.transaction(false);
         connection.setAutoCommit(true);
     }
@@ -720,16 +724,7 @@ public class RedshiftDataService implements Resettable, StoredResourceArns {
                 default -> {
                     boolean committed = ("COMMIT".equals(command) || "END".equals(command))
                             && !session.transactionFailed();
-                    if (!connection.getAutoCommit()) {
-                        if (committed) {
-                            connection.commit();
-                        } else {
-                            connection.rollback();
-                        }
-                    }
-                    completeAudit.accept(committed);
-                    session.transaction(false);
-                    connection.setAutoCommit(true);
+                    endRetainedTransaction(connection, session, committed, completeAudit);
                 }
             }
         });
@@ -1378,7 +1373,7 @@ public class RedshiftDataService implements Resettable, StoredResourceArns {
                 userChanges.complete(command);
                 if (retained != null && retained.inTransaction() && RedshiftAuditSql.isStandaloneTruncate(command)) {
                     commitEntry(execution, last && i == commands.size() - 1,
-                            () -> commitRetainedTruncate(connection, retained, userChanges::commit));
+                            () -> endRetainedTransaction(connection, retained, true, committed -> userChanges.commit()));
                 }
             } finally {
                 duration += result.durationNanos;

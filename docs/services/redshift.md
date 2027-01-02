@@ -1111,8 +1111,10 @@ session-local temporary relation. Simple `SELECT ... FROM` and `JOIN` references
 `DROP TABLE`, single-target `TRUNCATE [TABLE]`, `COPY` targets, and table targets and `USING` table
 sources in `MERGE` use the same name. The PostgreSQL relation retains the hash in its quoted name;
 unquoted names are folded to lowercase. Reusing a retained Data API session keeps its temporary
-tables on the same connection. The `TRUNCATE` rewrite only normalizes the table name; it does not
-change transaction semantics.
+tables on the same connection. A successful standalone `TRUNCATE` commits the open transaction,
+as in Redshift, for ordinary and hash-prefixed tables. This behavior applies to simple and extended
+wire queries and retained Data API sessions, except batches using `TRANSACTION` mode (the default).
+A failed `TRUNCATE` does not commit the transaction.
 
 This rewrite does not cover hash-prefixed relations in nested queries or CTEs, comma-separated
 relation lists, qualified or explicitly quoted hash names, or multiple SQL statements in one wire

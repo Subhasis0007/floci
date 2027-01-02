@@ -155,17 +155,14 @@ class RedshiftDataSessionServiceTest {
         try (Fixture fixture = new Fixture()) {
             Connection connection = spy(JdbcConnections.open(fixture.url));
             when(fixture.factory.open(any())).thenReturn(connection);
-            String session = fixture.service.executeStatement(fixture.request("CREATE TABLE changes(id integer)")
-                    .put("SessionKeepAliveSeconds", 60), "us-east-1").path("SessionId").asString();
+            String session = openTruncateSession(fixture);
             fixture.service.executeStatement(fixture.reuse(session, "CREATE TABLE staging(id integer)"), "us-east-1");
             fixture.service.executeStatement(fixture.reuse(session, "INSERT INTO staging VALUES (9)"), "us-east-1");
             fixture.service.executeStatement(fixture.reuse(session, "BEGIN"), "us-east-1");
             fixture.service.executeStatement(fixture.reuse(session, "INSERT INTO changes VALUES (1)"), "us-east-1");
             assertEquals(0, fixture.count("changes"));
             String sql = "TRUNCATE TABLE staging";
-            String id = (batch ? fixture.service.batchExecuteStatement(
-                    fixture.sessionBatchRequest(session, sql).put("ExecutionMode", "AUTO_COMMIT"), "us-east-1")
-                    : fixture.service.executeStatement(fixture.reuse(session, sql), "us-east-1")).path("Id").asString();
+            String id = executeTruncate(fixture, session, sql, batch);
             assertEquals("FINISHED", fixture.service.describeStatement(fixture.mapper.createObjectNode().put("Id", id))
                     .path("Status").asString());
             // H2 commits TRUNCATE itself; assert the retained JDBC state as well as the SQL effects.
@@ -181,19 +178,27 @@ class RedshiftDataSessionServiceTest {
     @ValueSource(booleans = {false, true})
     void failedTruncateDoesNotCommitRetainedTransaction(boolean batch) throws Exception {
         try (Fixture fixture = new Fixture()) {
-            String session = fixture.service.executeStatement(fixture.request("CREATE TABLE changes(id integer)")
-                    .put("SessionKeepAliveSeconds", 60), "us-east-1").path("SessionId").asString();
+            String session = openTruncateSession(fixture);
             fixture.service.executeStatement(fixture.reuse(session, "BEGIN"), "us-east-1");
             fixture.service.executeStatement(fixture.reuse(session, "INSERT INTO changes VALUES (1)"), "us-east-1");
             String sql = "TRUNCATE TABLE missing_table";
-            String id = (batch ? fixture.service.batchExecuteStatement(
-                    fixture.sessionBatchRequest(session, sql).put("ExecutionMode", "AUTO_COMMIT"), "us-east-1")
-                    : fixture.service.executeStatement(fixture.reuse(session, sql), "us-east-1")).path("Id").asString();
+            String id = executeTruncate(fixture, session, sql, batch);
             assertEquals("FAILED", fixture.service.describeStatement(fixture.mapper.createObjectNode().put("Id", id))
                     .path("Status").asString());
             fixture.service.executeStatement(fixture.reuse(session, "COMMIT"), "us-east-1");
             assertEquals(0, fixture.count("changes"));
         }
+    }
+
+    private static String openTruncateSession(Fixture fixture) {
+        return fixture.service.executeStatement(fixture.request("CREATE TABLE changes(id integer)")
+                .put("SessionKeepAliveSeconds", 60), "us-east-1").path("SessionId").asString();
+    }
+
+    private static String executeTruncate(Fixture fixture, String session, String sql, boolean batch) {
+        return (batch ? fixture.service.batchExecuteStatement(
+                fixture.sessionBatchRequest(session, sql).put("ExecutionMode", "AUTO_COMMIT"), "us-east-1")
+                : fixture.service.executeStatement(fixture.reuse(session, sql), "us-east-1")).path("Id").asString();
     }
 
     @Test

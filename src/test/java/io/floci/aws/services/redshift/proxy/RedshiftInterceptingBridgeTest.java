@@ -520,6 +520,35 @@ class RedshiftInterceptingBridgeTest {
     }
 
     @Test
+    @Timeout(10)
+    void standaloneExtendedTruncateOutsideTransactionDoesNotWaitForCompletionBeforeSync() throws Exception {
+        startBridge();
+        testBackendEnd.setSoTimeout(3000);
+        testClientEnd.setSoTimeout(3000);
+        PostgresWireDecoder backendIn = new PostgresWireDecoder(testBackendEnd.getInputStream());
+        PostgresWireDecoder clientIn = new PostgresWireDecoder(testClientEnd.getInputStream());
+
+        sendUnnamedExtendedQuery("TRUNCATE TABLE staging");
+        assertEquals('P', backendIn.nextMessage().type());
+        writeBackendFrame('1', new byte[0]);
+        assertEquals('B', backendIn.nextMessage().type());
+        writeBackendFrame('2', new byte[0]);
+        assertEquals('D', backendIn.nextMessage().type());
+        writeBackendFrame('n', new byte[0]);
+        assertEquals('H', backendIn.nextMessage().type());
+        assertEquals('E', backendIn.nextMessage().type());
+
+        // A blocked table lock can delay CommandComplete arbitrarily. The normal pump must
+        // forward the client's Sync while the Execute is still waiting for the database.
+        assertEquals('S', backendIn.nextMessage().type());
+        writeBackendFrame('C', cString("TRUNCATE TABLE"));
+        writeBackendFrame('Z', new byte[]{'I'});
+        for (char expected : new char[]{'1', '2', 'n', 'C', 'Z'}) {
+            assertEquals(expected, clientIn.nextMessage().type());
+        }
+    }
+
+    @Test
     @Timeout(5)
     void extendedUnloadWithManifestCompletesAfterCopyOutCommandComplete() throws Exception {
         startBridge();

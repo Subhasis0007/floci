@@ -430,7 +430,7 @@ public class RedshiftInterceptingBridge {
         if (!rewritten.equals(sql)) {
             packet = PostgresWireDecoder.encodeQuery(rewritten);
         }
-        final byte[] query = packet;
+        byte[] query = packet;
         if (RedshiftAuditSql.isStandaloneTruncate(sql)) {
             if (!runWithBackendOwned(() -> runSimpleTruncate(query, sql), EXCHANGE_READ_TIMEOUT_MS)) {
                 // Do not silently leave a successful TRUNCATE inside a transaction that should have committed.
@@ -1057,6 +1057,12 @@ public class RedshiftInterceptingBridge {
     private void runExtendedTruncate(PostgresWireDecoder.FrontendMessage execute,
                                      BackendResponseCoordinator.Ticket ticket) throws IOException {
         OutputStream output = backend.getOutputStream();
+        // Ownership is acquired after earlier responses, so pipelined BEGIN/COMMIT is reflected here.
+        // Outside an explicit transaction the normal pump can wait for a slow TRUNCATE without a read deadline.
+        if (coordinator.lastReadyStatus() != 'T') {
+            write(output, execute.toPacketBytes());
+            return;
+        }
         output.write(execute.toPacketBytes());
         output.write(new byte[]{'H', 0, 0, 0, 4});
         output.flush();
@@ -1077,13 +1083,9 @@ public class RedshiftInterceptingBridge {
                                 S3CopySimulator.errorBody(exception.sqlState(), exception.getMessage())));
                         return;
                     }
+                    finishIdlePreparation(false);
                     coordinator.transactionEnded();
-                    copyBackend.onClientReady('I');
-                    udfResetRevertible = false;
-                    if (spectrumInterceptor != null && spectrumInterceptor.preparation() != null) {
-                        spectrumInterceptor.preparation().finishCycle(relationalBackend, true);
-                    }
-                    completeUserChanges(new byte[]{'I'});
+                    finishClientReady(new byte[]{'I'});
                 }
                 relayOwnedFrame(response);
                 return;
@@ -1498,12 +1500,7 @@ public class RedshiftInterceptingBridge {
                 spectrumInterceptor.preparation().discardPendingLoads(relationalBackend);
             }
             if (type == 'Z' && body.length > 0 && body[0] == 'I') {
-                udfResetRevertible = false;
-                if (rolledBackInCycle) {
-                    spectrumInterceptor.preparation().finishCycle(relationalBackend);
-                } else {
-                    spectrumInterceptor.preparation().finishCycle(relationalBackend, true);
-                }
+                finishIdlePreparation(rolledBackInCycle);
             }
             if (type == 'Z') {
                 rolledBackInCycle = false;
@@ -1519,11 +1516,26 @@ public class RedshiftInterceptingBridge {
         coordinator.onBackendFrame(type, body);
         if (type == 'Z') {
             relationalBackend.onSync();
-            if (body.length > 0) {
-                copyBackend.onClientReady((char) body[0]);
-            }
-            completeUserChanges(body);
+            finishClientReady(body);
         }
+    }
+
+    private void finishIdlePreparation(boolean rolledBack) {
+        udfResetRevertible = false;
+        if (spectrumInterceptor != null && spectrumInterceptor.preparation() != null) {
+            if (rolledBack) {
+                spectrumInterceptor.preparation().finishCycle(relationalBackend);
+            } else {
+                spectrumInterceptor.preparation().finishCycle(relationalBackend, true);
+            }
+        }
+    }
+
+    private void finishClientReady(byte[] body) {
+        if (body.length > 0) {
+            copyBackend.onClientReady((char) body[0]);
+        }
+        completeUserChanges(body);
     }
 
     private void pumpBackendToClient() {
