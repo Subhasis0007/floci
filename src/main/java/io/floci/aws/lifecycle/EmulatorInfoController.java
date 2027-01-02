@@ -258,6 +258,9 @@ public class EmulatorInfoController {
     }
 
     private synchronized void performReset() {
+        // Refuse an unsafe reset before any service or container state is changed.
+        // Core checks again during the wipe in case the directory state changes.
+        storageFactory.checkResetAllowed();
         // Resolve live instances before taking any storage locks. Serialize resets so one reset
         // cannot resume a publisher while another is still wiping its storage.
         List<Resettable> services = new ArrayList<>();
