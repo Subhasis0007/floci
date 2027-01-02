@@ -206,6 +206,20 @@ class EmulatorInfoControllerTest {
     }
 
     @Test
+    void storageRefusalPrecedesServiceChecksAndContainerTeardown() {
+        StorageException refusal = new StorageException("reset refused", new IOException());
+        doThrow(refusal).when(storageFactory).checkResetAllowed();
+        lenient().when(resettables.iterator()).thenReturn(List.of(resettable).iterator());
+        lenient().when(containerTeardowns.iterator()).thenReturn(List.of(sageMakerTeardown).iterator());
+
+        assertSame(refusal, assertThrows(StorageException.class, controller::reset));
+
+        verify(storageFactory).checkResetAllowed();
+        verifyNoMoreInteractions(storageFactory);
+        verifyNoInteractions(resettables, containerTeardowns, resettable, sageMakerTeardown);
+    }
+
+    @Test
     @DisplayName("Should stop every managed container before wiping storage on reset")
     void reset_stopsManagedContainersBeforeClearingStorage() {
         when(containerTeardowns.iterator()).thenReturn(List.of(sageMakerTeardown, batchTeardown).iterator());
@@ -214,6 +228,8 @@ class EmulatorInfoControllerTest {
         controller.reset();
 
         InOrder order = inOrder(sageMakerTeardown, batchTeardown, storageFactory, resettable);
+        order.verify(storageFactory).checkResetAllowed();
+        order.verify(resettable).checkReset();
         order.verify(sageMakerTeardown).stopManagedContainers();
         order.verify(batchTeardown).stopManagedContainers();
         order.verify(storageFactory).clearAll(anySet());
@@ -439,7 +455,9 @@ class EmulatorInfoControllerTest {
         rollback.verify(resettable).checkReset();
         rollback.verify(resettable).cancelResetCheck();
         verifyNoMoreInteractions(resettable);
-        verifyNoInteractions(sageMakerTeardown, storageFactory);
+        verifyNoInteractions(sageMakerTeardown);
+        verify(storageFactory).checkResetAllowed();
+        verifyNoMoreInteractions(storageFactory);
     }
 
     @Test
@@ -476,6 +494,7 @@ class EmulatorInfoControllerTest {
         rollback.verify(resettable).cancelResetCheck();
         verifyNoMoreInteractions(resettable, refusing);
         verify(sageMakerTeardown, never()).stopManagedContainers();
-        verifyNoInteractions(storageFactory);
+        verify(storageFactory).checkResetAllowed();
+        verifyNoMoreInteractions(storageFactory);
     }
 }
