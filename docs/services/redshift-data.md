@@ -67,10 +67,12 @@ the block, rolling back its changes. A batch in the default or explicit `TRANSAC
 transaction boundary: its success commits the connection and its failure rolls it back, including
 any transaction opened by earlier Execute calls. An `AUTO_COMMIT` batch without an explicit
 transaction commits or rolls back each entry independently. If the retained session already has
-an explicit transaction, an `AUTO_COMMIT` batch does not implicitly commit it; successful entries
-remain part of the transaction, and SQL execution errors leave the transaction aborted until an explicit
-COMMIT or ROLLBACK ends the block. A command such as `VACUUM` is refused when the session has
-a transaction open and leaves that transaction aborted. Transaction-control modifiers beyond optional `WORK` or `TRANSACTION`
+an explicit transaction, successful entries in an `AUTO_COMMIT` batch normally remain part of that
+transaction. A successful standalone `TRUNCATE` is an exception: it commits the open transaction,
+whether issued through Execute or an `AUTO_COMMIT` batch. SQL execution errors, including a failed
+`TRUNCATE`, leave the transaction aborted until an explicit COMMIT or ROLLBACK ends the block.
+A command such as `VACUUM` is refused when the session has a transaction open and leaves that
+transaction aborted. Transaction-control modifiers beyond optional `WORK` or `TRANSACTION`
 are rejected before execution. The issue reporter verified the retained AUTO_COMMIT rollback
 behavior and TRANSACTION batch error prefix on AWS; other edge cases remain emulator compatibility behavior.
 
